@@ -226,11 +226,11 @@ function showTip(box, t, rows, title, ev) {
   let x = ev.clientX - b.left + 12; if (x + t.offsetWidth > b.width) x = ev.clientX - b.left - t.offsetWidth - 12;
   t.style.left = Math.max(0, x) + 'px'; t.style.top = Math.max(0, ev.clientY - b.top - 8) + 'px';
 }
-function lineChart(box, labels, series, colors) {
+function lineChart(box, labels, series, colors, onRange) {
   // series: [{name, values[], fmt(v), dashed}]
   const W = Math.max(box.clientWidth, 260), H = 230, m = { t: 8, r: 10, b: 24, l: 8 };
   const all = series.flatMap(s => s.values).filter(v => v != null);
-  const s = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Line chart' });
+  const s = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Line chart', style: onRange ? 'cursor:crosshair;user-select:none' : null });
   box.replaceChildren(...(series.length > 1 ? [h('div', { class: 'legend' }, series.map((sr, k) => h('span', null, h('i', { style: { background: sr.dashed ? 'transparent' : colors[k % colors.length], borderTop: sr.dashed ? '2px dashed ' + colors[k % colors.length] : 'none', height: sr.dashed ? '0' : '3px' } }), sr.name)))] : []), s);
   if (!all.length || labels.length < 1) { box.append(h('div', { class: 'err', text: 'No data' })); return; }
   const mx = Math.max(...all), mn = Math.min(...all), zoom = mn > 0 && (mx - mn) < 0.5 * mx, pad = (mx - mn) || 1;
@@ -247,26 +247,56 @@ function lineChart(box, labels, series, colors) {
   series.forEach((sr, k) => {
     let d = '', pen = false;
     sr.values.forEach((v, i) => { if (v == null) { pen = false; return; } d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1) + ' '; pen = true; });
-    s.append(svg('path', { d, fill: 'none', stroke: colors[k % colors.length], 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'stroke-dasharray': sr.dashed ? '5 4' : null }));
+    s.append(svg('path', { d, fill: 'none', stroke: colors[k % colors.length], 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke', 'stroke-dasharray': sr.dashed ? '5 4' : null }));
   });
+  const brush = svg('rect', { y: m.t, height: H - m.t - m.b, fill: 'var(--accent)', opacity: '0.18', stroke: 'var(--accent)', 'stroke-width': '1', style: 'display:none;pointer-events:none' });
+  s.append(brush);
   const rule = svg('line', { y1: m.t, y2: H - m.b, stroke: 'var(--muted)', 'stroke-dasharray': '2 3', style: 'display:none' }); s.append(rule);
   const dots = series.map((_, k) => svg('circle', { r: 3.5, fill: colors[k % colors.length], style: 'display:none' })); dots.forEach(d => s.append(d));
   const t = tipEl(box);
+  const idxAt = ev => {
+    const r = s.getBoundingClientRect(), x = (ev.clientX - r.left) * (W / (r.width || W));
+    return { x, i: Math.max(0, Math.min(labels.length - 1, Math.round(labels.length === 1 ? 0 : ((x - m.l) / (W - m.l - m.r)) * (labels.length - 1)))) };
+  };
+  let dragStart = null, dragEnd = null;
+  if (onRange && labels.length > 1) {
+    s.addEventListener('mousedown', ev => {
+      if (ev.button !== 0) return;
+      const p = idxAt(ev);
+      dragStart = p.i; dragEnd = p.i;
+      brush.setAttribute('x', X(p.i)); brush.setAttribute('width', '2'); brush.style.display = '';
+    });
+    const finish = () => {
+      if (dragStart == null) return;
+      const a = Math.min(dragStart, dragEnd), b = Math.max(dragStart, dragEnd);
+      dragStart = null; dragEnd = null; brush.style.display = 'none';
+      if (a < b) onRange(a, b);
+    };
+    s.addEventListener('mouseup', finish);
+    window.addEventListener('mouseup', finish, { once: false });
+  }
   s.addEventListener('mousemove', ev => {
-    const r = s.getBoundingClientRect(), x = (ev.clientX - r.left) * (W / r.width);
-    const i = Math.max(0, Math.min(labels.length - 1, Math.round(labels.length === 1 ? 0 : ((x - m.l) / (W - m.l - m.r)) * (labels.length - 1))));
+    const { i } = idxAt(ev);
+    if (dragStart != null) {
+      dragEnd = i;
+      const x1 = X(Math.min(dragStart, dragEnd)), x2 = X(Math.max(dragStart, dragEnd));
+      brush.setAttribute('x', x1); brush.setAttribute('width', Math.max(2, x2 - x1));
+      showTip(box, t, [{ name: 'Range', value: `${labels[Math.min(dragStart, dragEnd)]} → ${labels[Math.max(dragStart, dragEnd)]}` }], 'Release to filter', ev);
+      return;
+    }
     rule.setAttribute('x1', X(i)); rule.setAttribute('x2', X(i)); rule.style.display = '';
     series.forEach((sr, k) => { const v = sr.values[i]; if (v == null) dots[k].style.display = 'none'; else { dots[k].setAttribute('cx', X(i)); dots[k].setAttribute('cy', Y(v)); dots[k].style.display = ''; } });
     showTip(box, t, series.map((sr, k) => ({ color: colors[k % colors.length], name: sr.name, value: sr.fmt(sr.values[i]) })), labels[i], ev);
   });
   s.addEventListener('mouseleave', () => { rule.style.display = 'none'; dots.forEach(d => d.style.display = 'none'); t.style.display = 'none'; });
 }
-function barChart(box, labels, values, fmt, axisFmt, color, horizontal) {
+function barChart(box, labels, values, fmt, axisFmt, color, horizontal, onSelect, selected) {
   const n = labels.length, W = Math.max(box.clientWidth, 260);
   const s = svg('svg', { role: 'img', 'aria-label': 'Bar chart' });
   box.replaceChildren(s);
   if (!n) { box.append(h('div', { class: 'err', text: 'No data' })); return; }
   const t = tipEl(box), vmax = Math.max(...values.map(v => v || 0), 0) || 1;
+  const selSet = selected && selected.size ? selected : null;
   if (horizontal) {
     const rowH = 24, H = n * rowH + 8; s.setAttribute('viewBox', `0 0 ${W} ${H}`);
     const tmp = svg('text', { class: 'axis' }); s.append(tmp);
@@ -274,13 +304,15 @@ function barChart(box, labels, values, fmt, axisFmt, color, horizontal) {
     let vw = 0; values.forEach(v => { tmp.textContent = fmt(v); vw = Math.max(vw, tlen(tmp, tmp.textContent)); }); tmp.remove(); vw = Math.ceil(vw) + 8;
     const X = v => lw + (v / vmax) * Math.max(10, W - lw - vw - 6);
     labels.forEach((l, i) => {
-      const y = i * rowH + 4, ax = svg('g', { class: 'axis' });
+      const y = i * rowH + 4, ax = svg('g', { class: 'axis' }), active = !selSet || selSet.has(l);
       ax.append(svg('text', { x: lw - 6, y: y + 12, 'text-anchor': 'end', style: 'fill:var(--fg)' }, l.length > 28 ? l.slice(0, 27) + '…' : l));
-      s.append(ax, svg('rect', { x: lw, y: y + 2, width: Math.max(1, X(values[i] || 0) - lw), height: 15, rx: 3, fill: color }),
+      s.append(ax, svg('rect', { x: lw, y: y + 2, width: Math.max(1, X(values[i] || 0) - lw), height: 15, rx: 3, fill: color, opacity: active ? '1' : '0.35' }),
         svg('text', { x: X(values[i] || 0) + 5, y: y + 13, style: 'font-size:10px;fill:var(--muted)' }, fmt(values[i])));
-      const hit = svg('rect', { x: 0, y, width: W, height: rowH, fill: 'transparent' });
-      hit.addEventListener('mousemove', ev => showTip(box, t, [{ name: 'Value', value: fmt(values[i], true) }], l, ev));
-      hit.addEventListener('mouseleave', () => t.style.display = 'none'); s.append(hit);
+      const hit = svg('rect', { x: 0, y, width: W, height: rowH, fill: 'transparent', 'data-bar': l, style: onSelect ? 'cursor:pointer' : null });
+      hit.addEventListener('mousemove', ev => showTip(box, t, [{ name: 'Value', value: fmt(values[i], true) }], l + (onSelect ? ' (click to filter)' : ''), ev));
+      hit.addEventListener('mouseleave', () => t.style.display = 'none');
+      if (onSelect) hit.addEventListener('click', () => onSelect(l));
+      s.append(hit);
     });
   } else {
     const H = 230, m = { t: 8, r: 8, b: 40, l: 8 }, ticks = niceTicks(vmax), hi = ticks[ticks.length - 1];
@@ -290,12 +322,14 @@ function barChart(box, labels, values, fmt, axisFmt, color, horizontal) {
     ticks.forEach(v => ax.append(svg('line', { x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v), class: 'grid-l' }), svg('text', { x: m.l - 6, y: Y(v) + 3, 'text-anchor': 'end' }, axisFmt(v))));
     const every = Math.ceil(n / Math.max(1, Math.floor((W - m.l) / 60)));
     labels.forEach((l, i) => {
-      const x = m.l + i * bw + bw * 0.15, w = bw * 0.7;
-      s.append(svg('rect', { x, y: Y(values[i] || 0), width: w, height: Math.max(0, H - m.b - Y(values[i] || 0)), rx: 3, fill: color }));
+      const x = m.l + i * bw + bw * 0.15, w = bw * 0.7, active = !selSet || selSet.has(l);
+      s.append(svg('rect', { x, y: Y(values[i] || 0), width: w, height: Math.max(0, H - m.b - Y(values[i] || 0)), rx: 3, fill: color, opacity: active ? '1' : '0.35' }));
       if (i % every === 0) ax.append(svg('text', { x: x + w / 2, y: H - m.b + 14, 'text-anchor': 'middle' }, l.length > 10 ? l.slice(0, 9) + '…' : l));
-      const hit = svg('rect', { x: m.l + i * bw, y: 0, width: bw, height: H - m.b, fill: 'transparent' });
-      hit.addEventListener('mousemove', ev => showTip(box, t, [{ name: 'Value', value: fmt(values[i], true) }], l, ev));
-      hit.addEventListener('mouseleave', () => t.style.display = 'none'); s.append(hit);
+      const hit = svg('rect', { x: m.l + i * bw, y: 0, width: bw, height: H - m.b, fill: 'transparent', 'data-bar': l, style: onSelect ? 'cursor:pointer' : null });
+      hit.addEventListener('mousemove', ev => showTip(box, t, [{ name: 'Value', value: fmt(values[i], true) }], l + (onSelect ? ' (click to filter)' : ''), ev));
+      hit.addEventListener('mouseleave', () => t.style.display = 'none');
+      if (onSelect) hit.addEventListener('click', () => onSelect(l));
+      s.append(hit);
     });
   }
 }
@@ -610,7 +644,7 @@ function tileEl(tile) {
   }
   const tools = h('div', { class: 'tools' },
     iconBtn('info', 'About this data', null, b => attachInfo(b, tile)),
-    iconBtn('sparkle', 'Explain this data with Claude', () => openExplain(tile), null, 'ai'),
+    iconBtn('sparkle', (S.spec.ask && S.spec.ask.connector) ? 'Ask Snowflake' : 'Explain this data with Claude', () => openExplain(tile), null, 'ai'),
     iconBtn('pencil', 'Edit tile', () => openTileEditor(tile)));
   head.append(tools);
   const el = h('section', { class: 'tile ' + tile.type, 'data-tile-id': tile.id, style: { gridColumn: `span ${tile.span || 4}` } }, head, body);
@@ -665,12 +699,21 @@ function lineBody(tile, body) {
   const labels = rows.map(r => shortP(r[t.dimension]));
   const series = [{ name: m.label, values: rows.map(r => r[sel]), fmt: v => fmtVal(v, m, true), axis: v => fmtVal(v, m) }];
   if (cm && sel === ms[0]) { const c = metricOf(cm); series.push({ name: c.label, values: rows.map(r => r[cm]), fmt: v => fmtVal(v, c, true), axis: v => fmtVal(v, c), dashed: true }); }
-  lineChart(body, labels, series, COLORS());
+  lineChart(body, labels, series, COLORS(), (a, b) => {
+    const fromVal = rows[a] && rows[a][t.dimension], toVal = rows[b] && rows[b][t.dimension];
+    if (fromVal != null && toVal != null) persist([{ op: 'set_filter', filter: { dimension: t.dimension, op: 'between', values: [fromVal, toVal] } }]).then(fetchAll);
+  });
 }
 function barBody(tile, body) {
   const d = S.data['tile:' + tile.id], dim = tile.x, ms = tile.metrics, sel = S.tileMetric[tile.id] || ms[0], m = metricOf(sel);
   const rows = [...d.rows].filter(r => r[sel] != null).sort((a, b) => (b[sel] || 0) - (a[sel] || 0)).slice(0, tile.limit || 15);
-  barChart(body, rows.map(r => String(r[dim])), rows.map(r => r[sel]), (v, full) => fmtVal(v, m, full), v => fmtVal(v, m), COLORS()[0], tile.type === 'hbar');
+  const cur = S.spec.filters.find(f => f.dimension === dim);
+  const selected = cur && cur.op === 'in' && Array.isArray(cur.values) ? new Set(cur.values.map(String)) : null;
+  barChart(body, rows.map(r => String(r[dim])), rows.map(r => r[sel]), (v, full) => fmtVal(v, m, full), v => fmtVal(v, m), COLORS()[0], tile.type === 'hbar', val => {
+    const next = new Set(selected || []);
+    if (next.has(val)) next.delete(val); else next.add(val);
+    persist([{ op: 'set_filter', filter: { dimension: dim, op: 'in', values: [...next] } }]).then(fetchAll);
+  }, selected);
 }
 function tableBody(tile, body) {
   const d = S.data['tile:' + tile.id], dim = tile.groupBy, ms = tile.metrics, st = S.sort[tile.id] || { col: ms[0], dir: -1 };
@@ -831,13 +874,14 @@ function renderAnswer(out, p, via) {
 
 /* ---------- Explain with AI (dialog) ---------- */
 function openExplain(tile) {
-  const ta = h('textarea', { 'aria-label': 'Question for Claude' }); ta.value = explainDefault(tile);
+  const hasAsk = !!(S.spec.ask && S.spec.ask.connector);
+  const ta = h('textarea', { 'aria-label': hasAsk ? 'Question for Snowflake' : 'Question for Claude' }); ta.value = explainDefault(tile);
   const ctx = h('input', { type: 'checkbox', checked: true, id: 'ctxchk' });
   const status = h('div', { class: 'muted', style: { marginTop: '6px' } });
   const out = h('div', { class: 'ask-out', 'aria-live': 'polite' });
   const inline = inlineConfigured();
   let ac = null;
-  const chat = h('button', { class: 'btn' + (inline ? '' : ' primary'), type: 'button', onclick: async () => {
+  const chat = inline ? null : h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     const text = explainMessage(tile, ta.value.trim() || explainDefault(tile), ctx.checked);
     chat.disabled = true; status.textContent = 'Sending…';
     try {
@@ -847,13 +891,13 @@ function openExplain(tile) {
     } catch (e) {
       chat.disabled = false; status.textContent = 'Could not send or copy automatically (' + e.message + '). Select the question above and copy it.'; ta.value = text; ta.select();
     }
-  } }, inline ? null : icon('sparkle'), inline ? 'Ask Claude in chat instead' : 'Ask Claude');
+  } }, icon('sparkle'), 'Ask Claude');
   const ask = !inline ? null : h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     const ask_ = S.spec.ask, server = ask_.connector, tool = ask_.tool || 'ask_semantic_view', fq = viewOfTile(tile), view = splitView(fq);
-    if (!view) { out.replaceChildren(h('div', { class: 'bad', text: 'This tile has no queryable semantic view in the snapshot (metric.view is missing). Use "Ask Claude in chat instead".' })); return; }
+    if (!view) { out.replaceChildren(h('div', { class: 'bad', text: 'This tile has no queryable semantic view in the snapshot (metric.view is missing).' })); return; }
     ask.disabled = true; status.textContent = ''; out.replaceChildren(h('div', { class: 'muted', text: `Asking ${server}…` }));
     const mcp = await inlineMcp();
-    if (!mcp) { ask.disabled = false; out.replaceChildren(h('div', { class: 'bad', text: 'Asking from inside this page is not available here. Use "Ask Claude in chat instead".' })); return; }
+    if (!mcp) { ask.disabled = false; out.replaceChildren(h('div', { class: 'bad', text: 'Asking from inside this page is not available here.' })); return; }
     ac = new AbortController(); const timer = setTimeout(() => ac.abort(), 120000);
     const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => ac.abort() });
     out.append(cancel);
@@ -867,9 +911,9 @@ function openExplain(tile) {
       out.replaceChildren(h('div', { class: 'bad', text: mcpErrorText(e, server) }));
     } finally { clearTimeout(timer); ask.disabled = false; ac = null; }
   } }, icon('sparkle'), 'Ask Snowflake');
-  showModal(h('div', null, h('h2', { text: 'Explain this data' }), h('div', { class: 'muted', text: tile.title }),
+  showModal(h('div', null, h('h2', { text: inline ? 'Ask Snowflake' : 'Explain this data' }), h('div', { class: 'muted', text: tile.title }),
     h('div', { class: 'field' }, h('label', { text: 'Question (edit before sending)' }), ta),
-    h('label', { class: 'opt', style: { display: 'flex', gap: '6px', alignItems: 'center' } }, ctx, 'Include dashboard context and the numbers shown (chat only)'),
+    inline ? null : h('label', { class: 'opt', style: { display: 'flex', gap: '6px', alignItems: 'center' } }, ctx, 'Include dashboard context and the numbers shown (chat only)'),
     status, h('div', { class: 'btns' }, h('span'), h('div', { class: 'inline' }, h('button', { class: 'btn', type: 'button', text: 'Close', onclick: closeModal }), chat, ask)), out));
   setTimeout(() => ta.focus(), 0);
 }
