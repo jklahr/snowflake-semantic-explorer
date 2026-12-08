@@ -52,7 +52,26 @@ A snapshot is one self-contained `.html` file. It works offline, needs no hostin
      `{"mcp":{"servers":[{"server":"<ask.connector>","tools":["<ask.tool>"]}]}}`
      Then call `read_declaration` and confirm the server and tool are listed.
    - In your final message, say in two or three sentences what is on it and how to test and use it: filters on top (click a chip to change it, `+ Add filter` to add one), **click a KPI tile to set the measure shown across the charts and table**, drag across a trend chart to filter to a date range, **click any bar or table row to toggle combined filters across dimensions**, ⓘ for definitions, and **click ✦ on a tile to open the "Ask Snowflake" dialog** (the first call may show a consent prompt). Say it is a snapshot as of today and that the file contains the data.
-9. **Mention the live option once**, and only once: a live version that refreshes is available as the optional add-on `snowflake-semantic-explorer-dashboards`, which an administrator sets up.
+9. **Mention the live option once**, and only once: a live version that refreshes is available via **Path B2** (`--live` / `"live": true`), or via the optional add-on `snowflake-semantic-explorer-dashboards`, which an administrator sets up.
+
+## Path B2: live snapshot (`--live`)
+
+A live snapshot is built with the same `spec.json` and embedded fallback rows, plus a loader that refreshes the data from Snowflake via `query_semantic_view` every time a viewer opens the published artifact.
+
+1. **Build with `--live`** (or set `"live": true` in `spec.json`):
+   ```
+   python3 <this skill's folder>/scripts/build_snapshot.py --spec spec.json --out dashboard.html --live
+   ```
+   The builder keeps the embedded rows as structure and fallback, moves the main script into `<script type="text/plain" id="px-main">`, appends the live loader, and writes `capabilities.json` declaring **both** `query_semantic_view` and `ask_semantic_view`.
+2. **Publish and declare capabilities (required):**
+   - Call `Artifact/publish` on `dashboard.html`.
+   - Call `declare_capabilities` with the JSON from `capabilities.json`:
+     `{"mcp":{"servers":[{"server":"<ask.connector>","tools":["query_semantic_view","ask_semantic_view"]}]}}`
+   - Call `read_declaration` and confirm both tools are listed. Without `mcp` declared, `window.claude.use("mcp")` fails and the dashboard falls back to the saved snapshot.
+3. **Limits and behavior to know:**
+   - **250,000-character tool limit:** A single `query_semantic_view` response is truncated at ~250,000 characters, which causes a JSON parse error. The loader avoids this by querying in chunks (fiscal year × chunk dimension such as `CHANNEL`, up to 6 concurrent queries), merging scoped and `Actual`-filtered extra metrics, and trimming periods after `trim_after_last_actual`.
+   - **Per-viewer Snowflake access:** Each viewer's queries run with their own Snowflake connector access. Viewers without access (or if queries time out after 120 seconds) see an orange banner and the saved fallback snapshot.
+   - **Admin-managed alternative:** The optional add-on `snowflake-semantic-explorer-dashboards` remains the admin-managed alternative for server-rendered live dashboards.
 
 ### Changing a dashboard you built
 

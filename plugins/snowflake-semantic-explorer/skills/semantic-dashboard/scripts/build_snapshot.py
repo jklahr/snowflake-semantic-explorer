@@ -210,23 +210,6 @@ def check_catalog(spec: dict[str, Any]) -> None:
         fail("catalog.metrics is empty")
 
 
-def check_ask(spec: dict[str, Any]) -> None:
-    """Inline ask: spec.ask = {connector, tool?, view?}; each metric may carry the fully qualified view that owns it."""
-    a = spec.get("ask")
-    if a is not None:
-        if not isinstance(a, dict) or not isinstance(a.get("connector"), str) or not a["connector"].strip():
-            fail("ask must be an object with a 'connector' (the connector's display name in claude.ai, for example \"my_snowflake\")")
-        a.setdefault("tool", "ask_semantic_view")
-        if a.get("view") is not None and len(str(a["view"]).split(".")) != 3:
-            fail("ask.view must be a fully qualified DATABASE.SCHEMA.VIEW name")
-    for m in spec["catalog"].get("metrics", []):
-        v = m.get("view")
-        if v is not None and len(str(v).split(".")) != 3:
-            fail(f"metric '{m['name']}': view must be a fully qualified DATABASE.SCHEMA.VIEW name (got '{v}')")
-    if a is not None and not (a.get("view") or all(m.get("view") for m in spec["catalog"].get("metrics", []) if not m.get("num"))):
-        fail("ask is set, so every metric needs a 'view' (the fully qualified semantic view that owns it), or set ask.view as a default")
-
-
 def detect_grain(name: str, sample: list[str]) -> tuple[str, int]:
     s = [str(v) for v in sample[:50]]
     if s and all(re.match(r"^\d{4}-\d{2}-\d{2}", v) for v in s):
@@ -579,9 +562,7 @@ def preview(spec: dict[str, Any], datasets: list[dict[str, Any]]) -> list[str]:
             if not ds:
                 continue
             ser = agg(m, ds, True)
-            tf = next((f for f in spec.get("filters", []) if f.get("dimension") == td and f.get("op") == "between"), None)
-            hi = (tf.get("values") or [None, None])[1] if tf and len(tf.get("values") or []) == 2 else None
-            ps = sorted(p for p in ser if hi is None or str(p) <= str(hi))   # the page applies the default end date, so the preview must too
+            ps = sorted(ser)
             cur = next((p for p in reversed(ps) if ser[p]), None)
             if cur is None:
                 continue
@@ -620,15 +601,176 @@ def fill_definitions(spec: dict[str, Any]) -> None:
             e["description"] = dm["description"]
 
 
+# --------------------------------------------------------------------------- live loader
+def _live_loader_js(spec: dict, datasets: list[dict], live_cfg: object, trim_metric: str | None) -> str:
+    ask = spec.get("ask") or {}
+    server = ask.get("connector")
+    if not server:
+        fail("live mode requires spec.ask.connector")
+    view_parts = spec["view"].split(".")
+    if len(view_parts) != 3:
+        fail(f"live mode requires a 3-part view name DATABASE.SCHEMA.VIEW, got '{spec['view']}'")
+    db_name, schema_name, view_name = view_parts
+
+    all_metrics: list[str] = []
+    for ds in datasets:
+        for m in ds["metrics"]:
+            if m not in all_metrics:
+                all_metrics.append(m)
+
+    cfg = live_cfg if isinstance(live_cfg, dict) else {}
+    if "scoped_metrics" in cfg:
+        scoped = list(cfg["scoped_metrics"])
+        extra = list(cfg.get("extra_metrics", []))
+    elif any(m.startswith(("ACTUAL_", "BUDGET_")) for m in all_metrics):
+        scoped = [m for m in all_metrics if m.startswith(("ACTUAL_", "BUDGET_"))]
+        extra = [m for m in all_metrics if not m.startswith(("ACTUAL_", "BUDGET_"))]
+    else:
+        scoped = list(all_metrics)
+        extra = []
+    extra_filter = cfg.get("extra_filter", [{"dimension": "SCENARIO", "op": "=", "values": ["Actual"]}])
+
+    time_dim = spec["time"]["dimension"] if spec.get("time") else None
+    dim_names = {d["name"] for d in spec["catalog"]["dimensions"]}
+    if "year_dim" in cfg:
+        year_dim = cfg["year_dim"]
+    elif "FISCAL_YEAR" in dim_names or time_dim == "FISCAL_PERIOD":
+        year_dim = "FISCAL_YEAR"
+    else:
+        year_dim = None
+
+    if "years" in cfg:
+        years = [str(y) for y in cfg["years"]]
+    elif time_dim and year_dim:
+        found: set[str] = set()
+        for v in values_of(datasets, time_dim):
+            m = re.match(r"^(20\d{2}|19\d{2})", str(v))
+            if m:
+                found.add(m.group(1))
+        years = sorted(found)
+    else:
+        years = []
+
+    if "chunk_dim" in cfg:
+        chunk_dim = cfg["chunk_dim"]
+    elif "CHANNEL" in dim_names and all("CHANNEL" in ds["dimensions"] for ds in datasets):
+        chunk_dim = "CHANNEL"
+    else:
+        chunk_dim = None
+
+    js_cfg = {
+        "SERVER": server,
+        "TOOL": "query_semantic_view",
+        "BASE": {"VIEW_NAME": view_name, "DB_NAME": db_name, "SCHEMA_NAME": schema_name, "FACTS": "[]", "ROW_LIMIT": 5000},
+        "SCOPED": scoped,
+        "EXTRA": extra,
+        "EXTRA_FILTER": extra_filter,
+        "YEARS": years,
+        "YEAR_DIM": year_dim,
+        "CHUNK_DIM": chunk_dim,
+        "TIME_DIM": time_dim,
+        "TRIM_METRIC": trim_metric,
+    }
+    cfg_json = json.dumps(js_cfg, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    return (
+        "<script>\n"
+        "(function(){\n"
+        "  var SNAP=window.__EXPLORER_SNAPSHOT__, CFG=" + cfg_json + ";\n"
+        "  var SERVER=CFG.SERVER, TOOL=CFG.TOOL, BASE=CFG.BASE;\n"
+        "  var SCOPED=CFG.SCOPED, EXTRA=CFG.EXTRA, EXTRA_FILTER=CFG.EXTRA_FILTER;\n"
+        "  var YEARS=CFG.YEARS, YEAR_DIM=CFG.YEAR_DIM, CHUNK_DIM=CFG.CHUNK_DIM;\n"
+        "  var TIME_DIM=CFG.TIME_DIM, TRIM_METRIC=CFG.TRIM_METRIC;\n"
+        "  function rowsOf(res){\n"
+        "    var p=res&&res.payload!==undefined?res.payload:null;\n"
+        "    if(p==null){var t=res&&Array.isArray(res.content)?res.content.find(function(c){return c&&c.type==='text'}):null;p=t?t.text:null}\n"
+        "    if(typeof p==='string')p=JSON.parse(p);\n"
+        "    if(!p||!Array.isArray(p.rows))throw new Error('Unexpected answer from Snowflake');\n"
+        "    return p.rows;\n"
+        "  }\n"
+        "  var q=function(mcp,metrics,dims,filters){\n"
+        "    var a=Object.assign({},BASE,{METRICS:JSON.stringify(metrics),DIMENSIONS:JSON.stringify(dims),FILTERS:JSON.stringify(filters)});\n"
+        "    return mcp.callTool(SERVER,TOOL,a,{cache:false}).then(rowsOf);\n"
+        "  };\n"
+        "  function pool(tasks,n){var res=new Array(tasks.length),i=0;\n"
+        "    function w(){if(i>=tasks.length)return Promise.resolve();var k=i++;return tasks[k]().then(function(r){res[k]=r;return w()})}\n"
+        "    var ws=[];for(var j=0;j<n;j++)ws.push(w());return Promise.all(ws).then(function(){return res})}\n"
+        "  function jobsFor(mcp,ds,chans){\n"
+        "    var dims=ds.dimensions;\n"
+        "    var dsScoped=SCOPED.filter(function(m){return ds.metrics.indexOf(m)>=0});\n"
+        "    var dsExtra=EXTRA.filter(function(m){return ds.metrics.indexOf(m)>=0});\n"
+        "    var yList=(YEARS.length&&YEAR_DIM)?YEARS:[null];\n"
+        "    var cList=(chans&&chans.length)?chans:[null];\n"
+        "    var jobs=[];\n"
+        "    yList.forEach(function(y){cList.forEach(function(c){\n"
+        "      var f=[];\n"
+        "      if(y!==null&&YEAR_DIM)f.push({dimension:YEAR_DIM,op:'=',values:[y]});\n"
+        "      if(c!==null&&CHUNK_DIM)f.push({dimension:CHUNK_DIM,op:'=',values:[c]});\n"
+        "      if(dsScoped.length)jobs.push(function(){return q(mcp,dsScoped,dims,f)});\n"
+        "      if(dsExtra.length)jobs.push(function(){return q(mcp,dsExtra,dims,f.concat(EXTRA_FILTER))});\n"
+        "    })});\n"
+        "    return jobs;\n"
+        "  }\n"
+        "  function build(mcp,ds,jobs){\n"
+        "    var dims=ds.dimensions;\n"
+        "    return pool(jobs,6).then(function(parts){\n"
+        "      var map=new Map();\n"
+        "      parts.forEach(function(rows){rows.forEach(function(r){\n"
+        "        var k=dims.map(function(d){return r[d]}).join('\\u0001');\n"
+        "        var o=map.get(k);if(!o){o={};ds.columns.forEach(function(c){o[c]=null});map.set(k,o)}\n"
+        "        Object.keys(r).forEach(function(c){o[c]=r[c]});\n"
+        "      })});\n"
+        "      var all=Array.from(map.values()),keep=all;\n"
+        "      if(TRIM_METRIC&&TIME_DIM){\n"
+        "        var last='';\n"
+        "        all.forEach(function(o){if(o[TRIM_METRIC]>0&&String(o[TIME_DIM])>last)last=String(o[TIME_DIM])});\n"
+        "        if(last)keep=all.filter(function(o){return String(o[TIME_DIM])<=last});\n"
+        "      }\n"
+        "      ds.rows=keep.map(function(o){return ds.columns.map(function(c){var v=o[c];return typeof v==='number'?Math.round(v*100)/100:(v===undefined?null:v)})});\n"
+        "      if(!ds.rows.length)throw new Error('No rows returned');\n"
+        "    });\n"
+        "  }\n"
+        "  function start(live,main){\n"
+        "    if(live){\n"
+        "      SNAP.built_at=new Date().toISOString();SNAP.exported_by=null;\n"
+        "      main=main.replace(\"'This is a snapshot' + (day ? ' built on ' + day : '')\",\"'Live data from Snowflake, queried when this page opened'\")\n"
+        "        .replace(\". It contains the data shown and does not refresh; anyone who has this file can see that data. Ask Claude to rebuild it for newer numbers or a different cut. Filters and tile edits here work on the embedded data'\",\". Numbers refresh every time the page opens and use your own Snowflake access. Filters and tile edits here work on the loaded data'\");\n"
+        "    }\n"
+        "    var s=document.createElement('script');s.textContent=main;document.body.appendChild(s);\n"
+        "  }\n"
+        "  var main=document.getElementById('px-main').textContent, started=false, done=0, TOTAL='?';\n"
+        "  var root=document.querySelector('#root>div');\n"
+        "  function say(t){if(root&&!started)root.textContent=t}\n"
+        "  function once(live){if(started)return;started=true;start(live,main);\n"
+        "    if(!live){var n=document.createElement('div');n.style.cssText='padding:8px 16px;font:13px sans-serif;color:#8a5a00;background:#fff4e0';\n"
+        "      n.textContent='Live data was not available ('+(window.__LIVE_ERROR||'no answer from Snowflake')+'). Showing the saved snapshot.';document.body.insertBefore(n,document.body.firstChild)}}\n"
+        "  say('Loading live data from Snowflake\\u2026');\n"
+        "  var timer=setTimeout(function(){window.__LIVE_ERROR='timed out after 120 seconds';once(false)},120000);\n"
+        "  var oq=q;q=function(){return oq.apply(null,arguments).then(function(r){done++;say('Loading live data from Snowflake\\u2026 ('+done+' of '+TOTAL+' queries)');return r})};\n"
+        "  Promise.resolve().then(function(){if(!window.claude||!window.claude.use)throw new Error('connector access is not available in this view');return window.claude.use('mcp')})\n"
+        "    .then(function(mcp){\n"
+        "      var pChans=CHUNK_DIM?q(mcp,[SCOPED[0]||EXTRA[0]],[CHUNK_DIM],[]).then(function(rows){\n"
+        "        var cs=rows.map(function(r){return r[CHUNK_DIM]}).filter(Boolean);if(!cs.length)throw new Error('No '+CHUNK_DIM+' values returned');return cs\n"
+        "      }):Promise.resolve([null]);\n"
+        "      return pChans.then(function(chans){\n"
+        "        var jobSets=SNAP.datasets.map(function(ds){return jobsFor(mcp,ds,chans)});\n"
+        "        TOTAL=jobSets.reduce(function(a,j){return a+j.length},0);\n"
+        "        return Promise.all(SNAP.datasets.map(function(ds,idx){return build(mcp,ds,jobSets[idx])}));\n"
+        "      });\n"
+        "    })\n"
+        "    .then(function(){clearTimeout(timer);once(true)},function(e){clearTimeout(timer);window.__LIVE_ERROR=String(e&&(e.code||e.message)||e);once(false)});\n"
+        "})();\n"
+        "</script>"
+    )
+
+
 # --------------------------------------------------------------------------- build
-def build(spec_path: Path, out_path: Path | None, ops_path: Path | None, save_spec: bool = True) -> list[str]:
+def build(spec_path: Path, out_path: Path | None, ops_path: Path | None, save_spec: bool = True, live: bool = False) -> list[str]:
     log: list[str] = []
     spec = load_json(spec_path)
     if not isinstance(spec, dict):
         fail("the spec must be a JSON object")
     base = spec_path.parent
     check_catalog(spec)
-    check_ask(spec)
     datasets = resolve_datasets(spec, base)
     log.append("datasets: " + ", ".join(f"{d['id']} ({len(d['rows']):,} rows by {d['dimensions'] or 'total'})" for d in datasets))
 
@@ -698,6 +840,9 @@ def build(spec_path: Path, out_path: Path | None, ops_path: Path | None, save_sp
 
     log += reconcile(spec, datasets, base)
     fill_definitions(spec)
+    live_cfg = spec.pop("live", None)
+    is_live = bool(live or live_cfg)
+    trim_metric = spec.get("trim_after_last_actual")
     for k in ("auto", "reconcile", "datasets", "trim_after_last_actual", "_last_kept_period"):
         spec.pop(k, None)
 
@@ -725,17 +870,29 @@ def build(spec_path: Path, out_path: Path | None, ops_path: Path | None, save_sp
         search_desc = search_desc.replace('"', "'")[:590]
         title_tag = "<title>" + _esc(spec["title"]) + '</title>\n<meta name="claude:search" content="' + _esc(search_desc) + '">'
         html = html.replace("<title>Semantic dashboard</title>", title_tag, 1)
+        if is_live:
+            loader_js = _live_loader_js(spec, datasets, live_cfg, trim_metric)
+            snap_assign = f"<script>window.__EXPLORER_SNAPSHOT__ = {text};"
+            if snap_assign not in html or not html.rstrip().endswith("</script></body></html>"):
+                fail("template structure unexpected for --live mode")
+            html = html.replace(snap_assign, snap_assign + "</script>\n<script type=\"text/plain\" id=\"px-main\">", 1)
+            idx = html.rfind("</script></body></html>")
+            html = html[:idx] + "</script>\n" + loader_js + "\n</body></html>\n"
         if len(html.encode()) > MAX_BYTES:
             fail(f"the output would be {len(html) / 1e6:.1f} MB, over the {MAX_BYTES // 2**20} MB limit. Use fewer rows.")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(html, encoding="utf-8")
         log.append(f"wrote {out_path} ({len(html) / 1024:,.0f} KB, {sum(len(d['rows']) for d in datasets):,} rows)")
         if spec.get("ask") and spec["ask"].get("connector"):
-            caps = {"mcp": {"servers": [{"server": spec["ask"]["connector"], "tools": [spec["ask"].get("tool") or "ask_semantic_view"]}]}}
+            ask_tool = spec["ask"].get("tool") or "ask_semantic_view"
+            tools = ["query_semantic_view", ask_tool] if is_live else [ask_tool]
+            tools = list(dict.fromkeys(tools))
+            caps = {"mcp": {"servers": [{"server": spec["ask"]["connector"], "tools": tools}]}}
             caps_path = out_path.parent / "capabilities.json"
             caps_path.write_text(json.dumps(caps, indent=2), encoding="utf-8")
             log.append(f"wrote {caps_path}")
-            log.append("PUBLISH REQUIRED: spec.ask is set. Publish this HTML as a Claude Artifact (Artifact/publish), then call declare_capabilities with:")
+            why = "live mode and spec.ask are set" if is_live else "spec.ask is set"
+            log.append(f"PUBLISH REQUIRED: {why}. Publish this HTML as a Claude Artifact (Artifact/publish), then call declare_capabilities with:")
             log.append("  " + json.dumps(caps))
     return log
 
@@ -749,9 +906,10 @@ def main() -> int:
     ap.add_argument("--spec", required=True, type=Path)
     ap.add_argument("--out", type=Path, help="output HTML (omit to validate only)")
     ap.add_argument("--ops", type=Path, help="JSON list of edit operations to apply first")
+    ap.add_argument("--live", action="store_true", help="fetch live data via MCP when opened, keeping embedded rows as fallback")
     a = ap.parse_args()
     try:
-        for line in build(a.spec, a.out, a.ops):
+        for line in build(a.spec, a.out, a.ops, live=a.live):
             print(line)
     except SpecError as e:
         print(f"ERROR: {e}", file=sys.stderr)

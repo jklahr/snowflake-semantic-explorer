@@ -811,18 +811,35 @@ function attachInfo(btn, tile) {
 /* ---------- Explain with AI ---------- */
 function dimsForPrompt() { return S.spec.catalog.dimensions.filter(d => d.type !== 'time').slice(0, 3).map(d => d.label || d.name); }
 function explainDefault(tile) {
-  const dims = dimsForPrompt().join(', ') || 'the available dimensions';
+  const fl = describeFilters(), tf = timeFilter();
+  const scope = fl.length ? ' (' + fl.join('; ') + ')' : ' across all channels and brands';
+  const when = tf && filterActive(tf) ? ' in ' + filterText(tf) : '';
+  const lines = explainData(tile).split('\n').filter(Boolean);
   if (tile.type === 'kpi') {
-    const k = kpiModel(tile), m = metricOf(tile.metric);
-    if (k && k.value != null) {
-      const ch = k.change && k.change.pct != null ? `, ${fmtPct(k.change.pct)} ${k.change.label}` : '';
-      return `Explain ${m.label}: ${fmtVal(k.value, m, true)}${k.period ? ' in ' + k.period : ''}${ch}. What is driving it? Break it down by ${dims} and call out the biggest contributors and anything unusual.`;
-    }
-    return `Explain ${m.label} for the current filters. What is driving it, broken down by ${dims}?`;
+    const k = kpiModel(tile), m = metricOf(tile.metric), n = tile.metric;
+    const val = k && k.value != null ? fmtVal(k.value, m, true) : null;
+    const per = k && k.period && !/^selected range$/i.test(k.period) ? k.period : '';
+    const vs = k && k.cmp ? `, ${fmtPct(k.cmp.pct)} ${k.cmp.label || 'vs budget'}` : '';
+    const head = `${m.label} is ${val || 'shown'}${per ? ' for ' + per : when}${scope}${vs}.`;
+    if (m.ask_hint) return `${head} ${m.ask_hint}`;
+    if (/NET_REVENUE/.test(n)) return `${head} Which channels, customers and brands account for most of the gap to budget, and is it trade spend (net revenue is gross sales less trade spend) or case volume? Name the biggest shortfalls and any that are ahead of plan.`;
+    if (/GROSS_MARGIN_PCT/.test(n)) return `${head} What explains the difference to budget: brand mix, channel mix, trade spend or cost of goods? Rank the channels and brands that pull gross margin % up or down the most.`;
+    if (/CONTRIBUTION_MARGIN/.test(n)) return `${head} Contribution margin is gross profit less brand marketing. How much of the gap to budget comes from gross profit versus brand marketing spend, and which brands and customers drive it?`;
+    if (/TRADE_RATE/.test(n)) return `${head} Trade rate is trade spend as a share of gross sales. Which channels, customers and brands have the highest and lowest rate, and how does that compare with the same periods last year?`;
+    return `${head} What is driving it? Break it down by ${dimsForPrompt().join(', ') || 'the available dimensions'} and call out the biggest contributors and anything unusual.`;
   }
-  if (tile.type === 'line') return `Explain the trend in "${tile.title}". Identify turning points, seasonality and outliers, and what is likely driving them across ${dims}.`;
-  if (tile.type === 'table') return `Explain what stands out in "${tile.title}". Which ${dimOf(tile.groupBy).label} values are over- or under-performing, and why?`;
-  return `Explain the differences shown in "${tile.title}". What explains the leaders and laggards, and is the distribution unusual?`;
+  if (tile.type === 'line') {
+    const m = metricOf(selMetric(tile));
+    if (m.ask_hint) return `${tile.title}${scope}. ${m.label} for the latest periods shown:\n${lines.slice(1, 7).join('\n')}\n${m.ask_hint}`;
+    return `${tile.title}${scope}. ${m.label} for the latest periods shown:\n${lines.slice(1, 7).join('\n')}\nWhich periods fell furthest short of budget (or beat it) and what drove each by channel and customer? Is the trend explained by trade spend, volume or mix?`;
+  }
+  const dim = dimOf(tile.groupBy || tile.x).label;
+  const m = metricOf(selMetric(tile));
+  if (m.ask_hint) return `${tile.title}${scope}${when}. Currently shown, by ${dim}:\n${lines.slice(1, 7).join('\n')}\n${m.ask_hint}`;
+  const hint = /customer/i.test(dim) ? 'Which customers are most responsible for the miss to budget, and are any growing or shrinking sharply against last year?'
+    : /brand/i.test(dim) ? 'Which brands explain the gap to budget, and how do their contribution margin % and trade rate compare?'
+    : 'Which channels have the largest gap between actual and budget net revenue, and why? Compare contribution margin % and trade rate across them.';
+  return `${tile.title}${scope}${when}. Currently shown, by ${dim} (top rows by ${m.label}):\n${lines.slice(1, 7).join('\n')}\n${hint} Use actuals against budget and confirm the figures.`;
 }
 function explainData(tile) {
   const lines = [];
