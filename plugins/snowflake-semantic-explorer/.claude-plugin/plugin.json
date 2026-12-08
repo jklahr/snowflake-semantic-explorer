@@ -1,6 +1,6 @@
 {
   "name": "snowflake-semantic-explorer",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Explore your Snowflake data estate, analyze semantic views with governed metrics, build dashboards, and run agentic deep dives. Works with a standard Snowflake-managed MCP server; no hosting required.",
   "author": {
     "name": "Your Team"

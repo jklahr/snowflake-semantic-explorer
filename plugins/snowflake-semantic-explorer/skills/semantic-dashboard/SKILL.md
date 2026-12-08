@@ -5,7 +5,7 @@ description: Build an interactive dashboard from a Snowflake semantic view and g
 
 # Semantic dashboard
 
-snowflake-semantic-explorer v0.6.1
+snowflake-semantic-explorer v0.6.2
 
 > Tool names are the common ones; if your server differs, see `../explore-data-estate/references/snowflake-tools.md`.
 
@@ -33,8 +33,9 @@ A snapshot is one self-contained `.html` file. It works offline, needs no hostin
 1. **Choose the view** (use `explore-data-estate` if the user has not; with an ontology that means choosing the domain, finding the concept and taking its bound semantic view). Call `describe_semantic_view` (retry once, then the SQL fallback). Keep the exact metric and dimension names, their descriptions, and the view's comment. **For each metric you will use, look up its concept** in the chosen ontology domain and keep the governed meaning for the info popover: `concept` = the concept name, `definition` = its `description`, `formula` = its `formula`, `source` = the domain name, `bound_to` = the view metric its asset names (`subObjectName`). If you use the Actual-scoped twin of the bound metric (for example `ACTUAL_NET_REVENUE` for a concept bound to `PNL_NET_REVENUE`), still attach the concept to the metric you use and keep `bound_to` as the metric the ontology names, so the popover is honest about the mapping. These go in `definitions.metrics.<NAME>.ontology` (see `references/snapshot-format.md`). If there is no ontology or no match, leave `ontology` out; the view's own description is shown instead. Do not invent definitions.
 2. **Decide what the dashboard covers.** Pick up to 4 headline metrics plus the plan or budget counterpart of each (`ACTUAL_X` with `BUDGET_X`), one time dimension, and at most two category dimensions the user would filter by. Prefer metrics that are sums. Read each metric's `EXPRESSION` in the describe output: `SUM(x)` is additive; `SUM(a) / NULLIF(SUM(b), 0)` is a ratio of two additive metrics, so declare it in the catalog with `num` and `den` set to the metrics whose expressions are `SUM(a)` and `SUM(b)` and fetch those two, never the ratio itself. A distinct count or other non-additive metric cannot be re-aggregated under filters: leave it out and tell the user.
 3. **Plan the datasets.** A dataset is one query result.
-   - *Main dataset:* the time dimension by the category dimensions, with all the metrics. Keep it to **about 500 rows or fewer**: every row has to be written out by you, so use a shorter period window (the last 12 to 24 periods is usually right) or one fewer dimension before you exceed that. Hard limit 50,000.
-   - *Optional detail dataset:* a high-cardinality dimension (customers, products) as a **top-N** table, for example the top 25 by the headline metric, with `"partial": true` and a `note` such as `"Top 25 customers by net revenue."` A partial dataset only answers at its own grain, and the page tells the user which filters do not apply to it.
+   - *Cube dataset (default):* Build one cube dataset with the time dimension and all filterable category dimensions (for example `FISCAL_PERIOD × CHANNEL × CUSTOMER_NAME × BRAND`), carrying all headline metrics. Keep it under 50,000 rows and fetch it in chunks (per fiscal year, or per year × channel). Join metrics with a different scope (for example Actual-only cost metrics) in at the same grain. Fall back to smaller datasets only if the cube is too big.
+   - *Fallback / detail dataset:* If the cube is too big, use a main dataset (time dimension by the main category dimensions) plus an optional detail dataset for a high-cardinality dimension (customers, products) as a **top-N** table with `"partial": true` and a `note` such as `"Top 25 customers by net revenue."` A partial dataset only answers at its own grain, and the page tells the user which filters do not apply to it.
+   - *Tile design:* List the KPI metrics first, in KPI order, in the `metrics` of every trend, bar, and table tile. Give KPI tiles a `compare` budget metric and `sparkline: true`.
    - Drop future periods that have a plan but no actuals; the builder does this if you set `trim_after_last_actual` to the actual metric.
 4. **Query.** Use `query_semantic_view` (list arguments are JSON strings: see `../explore-data-estate/references/snowflake-tools.md`) with scoped metrics (explicitly "actual" or "budget", never an unscoped one that mixes scenarios). One query per dataset. Each result includes the `sql` it ran: copy it into that dataset's `sql` field so the info popover can show how the data was fetched. If a result is long, split it by period range into several queries and keep each result as its own file.
 5. **Reconcile query.** Run one more query with **no dimensions** for each headline metric, with the same filters. Its totals go into `reconcile`. This is what proves you copied every row correctly.
@@ -50,7 +51,7 @@ A snapshot is one self-contained `.html` file. It works offline, needs no hostin
    - **Order: publish first, then declare.** Call `Artifact/publish` on `dashboard.html` (which already contains `<meta name="claude:search" content="...">` right after `<title>`; keep it 2–4 plain sentences under 600 chars), then call `declare_capabilities` with the JSON from `capabilities.json`:
      `{"mcp":{"servers":[{"server":"<ask.connector>","tools":["<ask.tool>"]}]}}`
      Then call `read_declaration` and confirm the server and tool are listed.
-   - In your final message, say in two or three sentences what is on it and how to test and use it: filters on top (click a chip to change it, `+ Add filter` to add one), drag across a trend chart to filter to a date range, click any bar on a bar chart to toggle it as a filter, ⓘ for definitions, and **click ✦ on a tile to open the "Ask Snowflake" dialog** (the first call may show a consent prompt). Say it is a snapshot as of today and that the file contains the data.
+   - In your final message, say in two or three sentences what is on it and how to test and use it: filters on top (click a chip to change it, `+ Add filter` to add one), **click a KPI tile to set the measure shown across the charts and table**, drag across a trend chart to filter to a date range, **click any bar or table row to toggle combined filters across dimensions**, ⓘ for definitions, and **click ✦ on a tile to open the "Ask Snowflake" dialog** (the first call may show a consent prompt). Say it is a snapshot as of today and that the file contains the data.
 9. **Mention the live option once**, and only once: a live version that refreshes is available as the optional add-on `snowflake-semantic-explorer-dashboards`, which an administrator sets up.
 
 ### Changing a dashboard you built
@@ -87,6 +88,6 @@ For one or two numbers or one chart, answer inline. Chart type, placement, and t
 ## Files in this skill
 
 - `scripts/build_snapshot.py`: validates, reconciles, applies edits, writes the HTML. Python 3.9+, standard library only.
-- `assets/explorer.template.html`: the page (generated from the shared UI source; do not edit).
+- `assets/explorer.template.html`: the page (generated from the shared UI source; do not edit). Supports KPI focus (clicking a KPI sets the measure shown below), trend date-range brushing, and clicking bars or table rows to toggle combined filters across dimensions.
 - `references/snapshot-format.md`: spec and data file formats, operations, every error and its fix.
 - `references/control-mapping.md`: how to choose KPIs, charts and filters from the view's metadata.

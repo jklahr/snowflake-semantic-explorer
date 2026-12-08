@@ -35,6 +35,8 @@ button{font:inherit;color:inherit;cursor:pointer}
 .chip .rm:hover{color:var(--bad)}
 .grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px}
 .tile{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:10px 12px 12px;min-width:0;position:relative;display:flex;flex-direction:column;min-height:120px}
+.tile.kpi{cursor:pointer}
+.tile.kpi.focus{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .tile-h{display:flex;align-items:center;gap:4px;margin-bottom:6px}
 .tile-h h3{font-size:.85rem;font-weight:600;margin:0;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tile-h select{font:inherit;font-size:.75rem;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:2px 4px;max-width:140px}
@@ -58,6 +60,8 @@ th{position:sticky;top:0;background:var(--panel);text-align:right;color:var(--mu
 td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 th:first-child,td:first-child{text-align:left}
 tbody tr:hover{background:var(--soft)}
+tbody tr[data-row]{cursor:pointer}
+tbody tr.sel{background:color-mix(in srgb,var(--accent) 14%,var(--panel));font-weight:600}
 .skeleton{background:linear-gradient(90deg,var(--soft),var(--line),var(--soft));background-size:200% 100%;animation:sk 1.2s infinite;border-radius:6px;height:100%;min-height:36px}
 @keyframes sk{from{background-position:200% 0}to{background-position:-200% 0}}
 @media (prefers-reduced-motion:reduce){.skeleton{animation:none}}
@@ -502,7 +506,7 @@ const LocalTransport = (() => {
 })();
 
 /* Semantic Explorer dashboard app (MCP App). */
-const S = { spec: null, data: {}, errors: {}, tileMetric: {}, sort: {}, gen: 0, busy: false, pop: null, popAnchor: null, mounts: [], toastT: null, ctxT: null };
+const S = { spec: null, data: {}, errors: {}, tileMetric: {}, sort: {}, focus: null, gen: 0, busy: false, pop: null, popAnchor: null, mounts: [], toastT: null, ctxT: null };
 const POP_LABEL = { DoD: 'DoD', WoW: 'WoW', MoM: 'MoM', QoQ: 'QoQ', YoY: 'YoY', none: 'None' };
 const COLORS = () => ['--c0', '--c1', '--c2', '--c3', '--c4', '--c5'].map(v => getComputedStyle(document.documentElement).getPropertyValue(v).trim() || '#3b6fb6');
 
@@ -517,6 +521,20 @@ const timeFilter = () => S.spec.filters.find(f => f.dimension === timeDim());
 const cmpMetric = t => t.compare ? (typeof t.compare === 'string' ? t.compare : t.compare.metric) : null;
 const cmpLabel = t => (t.compare && t.compare.label) || 'vs plan';
 const shortP = p => String(p).replace(/^FY(\d{2})(\d{2})-P/, 'FY$2 P');
+const focusFor = tile => (S.focus && (tile.metrics || []).includes(S.focus)) ? S.focus : null;
+const selMetric = tile => S.tileMetric[tile.id] || focusFor(tile) || (tile.metrics && tile.metrics[0]);
+function setFocus(metric) {
+  S.focus = S.focus === metric ? null : metric;
+  S.tileMetric = {};
+  S.sort = {};
+  renderGrid();
+}
+function focusCompare(tile, sel) {
+  const ms = tile.metrics || [];
+  if (sel === ms[0]) return cmpMetric(tile);
+  const kpi = (S.spec.tiles || []).find(t => t.type === 'kpi' && t.metric === sel);
+  return kpi ? cmpMetric(kpi) : null;
+}
 
 async function persist(ops) {
   if (S.busy) return;
@@ -640,14 +658,23 @@ function tileEl(tile) {
   const head = h('div', { class: 'tile-h' }, h('h3', { text: tile.title, title: tile.title }));
   if (tile.type !== 'kpi' && tile.type !== 'table' && metrics.length > 1) {
     head.append(h('select', { 'aria-label': 'Measure', onchange: e => { S.tileMetric[tile.id] = e.target.value; renderGrid(); } },
-      metrics.map(n => h('option', { value: n, text: metricOf(n).label, selected: (S.tileMetric[tile.id] || metrics[0]) === n }))));
+      metrics.map(n => h('option', { value: n, text: metricOf(n).label, selected: selMetric(tile) === n }))));
   }
   const tools = h('div', { class: 'tools' },
     iconBtn('info', 'About this data', null, b => attachInfo(b, tile)),
     iconBtn('sparkle', inlineConfigured() ? 'Ask Snowflake' : 'Ask Claude', () => openExplain(tile), null, 'ai'),
     iconBtn('pencil', 'Edit tile', () => openTileEditor(tile)));
   head.append(tools);
-  const el = h('section', { class: 'tile ' + tile.type, 'data-tile-id': tile.id, style: { gridColumn: `span ${tile.span || 4}` } }, head, body);
+  const kpiFocused = tile.type === 'kpi' && S.focus === tile.metric;
+  const el = h('section', {
+    class: 'tile ' + tile.type + (kpiFocused ? ' focus' : ''),
+    'data-tile-id': tile.id,
+    style: { gridColumn: `span ${tile.span || 4}` },
+    onclick: tile.type === 'kpi' ? e => {
+      if (e.target.closest('.tools, button, select, .pop')) return;
+      setFocus(tile.metric);
+    } : null
+  }, head, body);
   const need = tileKeys(tile);
   const err = need.map(k => S.errors[k]).find(Boolean);
   if (err) { body.append(h('div', { class: 'err' }, h('i'), 'Failed to load', h('button', { class: 'btn ghost', onclick: () => fetchAll(), text: 'Retry' }))); return el; }
@@ -695,17 +722,17 @@ function seriesRows(primary) {
   return rows.slice(0, end + 1);
 }
 function lineBody(tile, body) {
-  const t = S.spec.time, ms = tile.metrics, sel = S.tileMetric[tile.id] || ms[0], rows = seriesRows(sel), m = metricOf(sel), cm = cmpMetric(tile);
+  const t = S.spec.time, sel = selMetric(tile), rows = seriesRows(sel), m = metricOf(sel), cm = focusCompare(tile, sel);
   const labels = rows.map(r => shortP(r[t.dimension]));
   const series = [{ name: m.label, values: rows.map(r => r[sel]), fmt: v => fmtVal(v, m, true), axis: v => fmtVal(v, m) }];
-  if (cm && sel === ms[0]) { const c = metricOf(cm); series.push({ name: c.label, values: rows.map(r => r[cm]), fmt: v => fmtVal(v, c, true), axis: v => fmtVal(v, c), dashed: true }); }
+  if (cm) { const c = metricOf(cm); series.push({ name: c.label, values: rows.map(r => r[cm]), fmt: v => fmtVal(v, c, true), axis: v => fmtVal(v, c), dashed: true }); }
   lineChart(body, labels, series, COLORS(), (a, b) => {
     const fromVal = rows[a] && rows[a][t.dimension], toVal = rows[b] && rows[b][t.dimension];
     if (fromVal != null && toVal != null) persist([{ op: 'set_filter', filter: { dimension: t.dimension, op: 'between', values: [fromVal, toVal] } }]).then(fetchAll);
   });
 }
 function barBody(tile, body) {
-  const d = S.data['tile:' + tile.id], dim = tile.x, ms = tile.metrics, sel = S.tileMetric[tile.id] || ms[0], m = metricOf(sel);
+  const d = S.data['tile:' + tile.id], dim = tile.x, sel = selMetric(tile), m = metricOf(sel);
   const rows = [...d.rows].filter(r => r[sel] != null).sort((a, b) => (b[sel] || 0) - (a[sel] || 0)).slice(0, tile.limit || 15);
   const cur = S.spec.filters.find(f => f.dimension === dim);
   const selected = cur && cur.op === 'in' && Array.isArray(cur.values) ? new Set(cur.values.map(String)) : null;
@@ -716,12 +743,25 @@ function barBody(tile, body) {
   }, selected);
 }
 function tableBody(tile, body) {
-  const d = S.data['tile:' + tile.id], dim = tile.groupBy, ms = tile.metrics, st = S.sort[tile.id] || { col: ms[0], dir: -1 };
+  const d = S.data['tile:' + tile.id], dim = tile.groupBy, ms = tile.metrics, st = S.sort[tile.id] || { col: selMetric(tile), dir: -1 };
   const rows = [...d.rows].sort((a, b) => st.col === dim ? String(a[dim]).localeCompare(String(b[dim])) * st.dir : ((a[st.col] || 0) - (b[st.col] || 0)) * st.dir);   // dir -1 = descending
+  const cur = S.spec.filters.find(f => f.dimension === dim);
+  const selected = cur && cur.op === 'in' && Array.isArray(cur.values) ? new Set(cur.values.map(String)) : null;
   const th = (c, label) => h('th', { text: label + (st.col === c ? (st.dir < 0 ? ' ↓' : ' ↑') : ''), onclick: () => { S.sort[tile.id] = { col: c, dir: st.col === c ? -st.dir : -1 }; renderGrid(); } });
   body.append(h('div', { class: 'tablewrap' }, h('table', null,
     h('thead', null, h('tr', null, th(dim, dimOf(dim).label), ms.map(n => th(n, metricOf(n).label)))),
-    h('tbody', null, rows.map(r => h('tr', null, h('td', { text: String(r[dim]) }), ms.map(n => h('td', { text: fmtVal(r[n], metricOf(n), true) }))))))));
+    h('tbody', null, rows.map(r => {
+      const val = String(r[dim]);
+      return h('tr', {
+        class: selected && selected.has(val) ? 'sel' : null,
+        'data-row': val,
+        onclick: () => {
+          const next = new Set(selected || []);
+          if (next.has(val)) next.delete(val); else next.add(val);
+          persist([{ op: 'set_filter', filter: { dimension: dim, op: 'in', values: [...next] } }]).then(fetchAll);
+        }
+      }, h('td', { text: val }), ms.map(n => h('td', { text: fmtVal(r[n], metricOf(n), true) })));
+    })))));
 }
 
 /* ---------- popovers ---------- */
@@ -787,17 +827,19 @@ function explainDefault(tile) {
 function explainData(tile) {
   const lines = [];
   if (tile.type === 'kpi') { const k = kpiModel(tile), m = metricOf(tile.metric); if (k && k.value != null) lines.push(`${m.label}: ${fmtVal(k.value, m, true)} (${k.period || 'range'})`, k.change && k.change.pct != null ? `${k.change.label} change: ${fmtPct(k.change.pct)} vs ${k.change.priorPeriod} (${fmtVal(k.change.prior, m, true)})` : '', k.cmp ? `${k.cmp.label}: ${fmtPct(k.cmp.pct)}` : ''); }
-  else if (tile.type === 'line' && S.data.series) { const rows = seriesRows(tile.metrics[0]).slice(-12), m = metricOf(tile.metrics[0]); lines.push(`Last ${rows.length} periods of ${m.label}:`, ...rows.map(r => `  ${r[timeDim()]}: ${fmtVal(r[m.name], m, true)}`)); }
-  else if (S.data['tile:' + tile.id]) { const d = S.data['tile:' + tile.id], dim = tile.type === 'table' ? tile.groupBy : tile.x; lines.push(`Top rows by ${metricOf(tile.metrics[0]).label}:`, ...d.rows.slice(0, 10).map(r => `  ${r[dim]}: ` + tile.metrics.map(n => `${metricOf(n).label} ${fmtVal(r[n], metricOf(n), true)}`).join(', '))); }
+  else if (tile.type === 'line' && S.data.series) { const sel = selMetric(tile), rows = seriesRows(sel).slice(-12), m = metricOf(sel); lines.push(`Last ${rows.length} periods of ${m.label}:`, ...rows.map(r => `  ${r[timeDim()]}: ${fmtVal(r[m.name], m, true)}`)); }
+  else if (S.data['tile:' + tile.id]) { const sel = selMetric(tile), d = S.data['tile:' + tile.id], dim = tile.type === 'table' ? tile.groupBy : tile.x; lines.push(`Top rows by ${metricOf(sel).label}:`, ...d.rows.slice(0, 10).map(r => `  ${r[dim]}: ` + tile.metrics.map(n => `${metricOf(n).label} ${fmtVal(r[n], metricOf(n), true)}`).join(', '))); }
   return lines.filter(Boolean).join('\n');
 }
 function explainMessage(tile, question, withContext) {
   if (!withContext) return question;
   const ms = tile.type === 'kpi' ? [tile.metric] : tile.metrics || [];
+  const sel = tile.type === 'kpi' ? tile.metric : selMetric(tile);
+  const cmp = tile.type === 'kpi' ? cmpMetric(tile) : focusCompare(tile, sel);
   const tf = timeFilter();
   return [question, '', '---', 'Dashboard context (use the Snowflake semantic view tools for deeper analysis; metric and dimension names below are exact):',
     `- Dashboard: ${S.spec.title} (${S.spec.id}), tile "${tile.title}" (${tile.id})`, `- Semantic view: ${S.spec.view}`,
-    `- Metrics: ${[...ms, cmpMetric(tile)].filter(Boolean).join(', ')}`, tile.x || tile.groupBy ? `- Grouped by: ${tile.x || tile.groupBy}` : '',
+    `- Metrics: ${[...new Set([sel, ...ms, cmp])].filter(Boolean).join(', ')}`, tile.x || tile.groupBy ? `- Grouped by: ${tile.x || tile.groupBy}` : '',
     `- Time dimension: ${timeDim() || 'none'}${tf && filterActive(tf) ? ' (' + filterText(tf) + ')' : ''}`,
     `- Active filters: ${JSON.stringify(S.spec.filters.filter(filterActive))}`, '- Data shown:', explainData(tile)].filter(x => x !== '').join('\n');
 }
@@ -813,7 +855,7 @@ async function inlineMcp() {
 }
 function viewOfTile(tile) {
   const ms = tile.type === 'kpi' ? [tile.metric] : (tile.metrics || []);
-  const first = tile.type !== 'kpi' && S.tileMetric[tile.id] ? [S.tileMetric[tile.id]] : [];
+  const first = tile.type !== 'kpi' ? [selMetric(tile)] : [];
   for (const n of [...first, ...ms]) { const v = metricOf(n).view; if (v) return v; }
   return (S.spec.ask && S.spec.ask.view) || null;
 }
