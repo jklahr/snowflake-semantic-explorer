@@ -5,7 +5,7 @@ description: Build an interactive dashboard from a Snowflake semantic view and g
 
 # Semantic dashboard
 
-snowflake-semantic-explorer v0.6.0
+snowflake-semantic-explorer v0.6.1
 
 > Tool names are the common ones; if your server differs, see `../explore-data-estate/references/snowflake-tools.md`.
 
@@ -39,13 +39,18 @@ A snapshot is one self-contained `.html` file. It works offline, needs no hostin
 4. **Query.** Use `query_semantic_view` (list arguments are JSON strings: see `../explore-data-estate/references/snowflake-tools.md`) with scoped metrics (explicitly "actual" or "budget", never an unscoped one that mixes scenarios). One query per dataset. Each result includes the `sql` it ran: copy it into that dataset's `sql` field so the info popover can show how the data was fetched. If a result is long, split it by period range into several queries and keep each result as its own file.
 5. **Reconcile query.** Run one more query with **no dimensions** for each headline metric, with the same filters. Its totals go into `reconcile`. This is what proves you copied every row correctly.
 6. **Write the files** into a working folder (`./semantic-explorer/<short-name>/`, or `/home/claude/` in a chat environment). For each result write `{"rows": [...]}` copying the tool's `rows` exactly, or the more compact `{"columns": [...], "data": [[...], ...]}`. Values may be rounded to whole numbers. Do not edit, sort or "tidy" values. Then write `spec.json` (format and a worked example in `references/snapshot-format.md`).
-   - **Always enable "Ask Snowflake" on every tile (never "Ask Claude").** Set top-level `"ask": {"connector": "<Snowflake MCP connector name>", "tool": "ask_semantic_view", "view": "<default qualified view>"}` in `spec.json`, and set `"view": "<DATABASE.SCHEMA.VIEW>"` on every non-ratio metric in `catalog.metrics`. This wires the ✦ button on every tile directly to the governed Snowflake agent (`ask_semantic_view`) instead of falling back to "Ask Claude".
+   - **Always enable "Ask Snowflake" on every tile (never "Ask Claude").** Call `ListConnectors`, choose the **connected** Snowflake connector, and never guess its display name (there can be near-identical entries where one is not connected). Set top-level `"ask": {"connector": "<exact connected Snowflake connector display name>", "tool": "ask_semantic_view", "view": "<default qualified view>"}` in `spec.json`, and set `"view": "<DATABASE.SCHEMA.VIEW>"` on every non-ratio metric in `catalog.metrics`. This wires the ✦ button on every tile directly to the governed Snowflake agent (`ask_semantic_view`).
 7. **Build:**
    ```
    python3 <this skill's folder>/scripts/build_snapshot.py --spec spec.json --out dashboard.html
    ```
-   Read the output. It lists the datasets, what reconciled, and **what the dashboard opens with** (each KPI's latest value and change). Compare those numbers with numbers you already got from queries. If it prints `ERROR:` the message says what to fix; fix that and rebuild. Never edit the HTML by hand and never skip a reconcile failure: it means rows were dropped, duplicated or mistyped.
-8. **Deliver.** Save the file where the user can open it and say where. In claude.ai or Cowork, put it in the outputs folder and present it (or publish it as an artifact if an artifact tool is available). In Claude Code, give the path and offer to open it. Then in two or three sentences say what is on it and how to use it: filters on top (click a chip to change it, `+ Add filter` to add one), **drag across a trend chart to filter to a date range**, **click any bar on a bar chart to toggle it as a filter**, ⓘ for definitions, ✦ to **Ask Snowflake** about a tile (powered by the governed agent), pencil to edit a tile, Reset edits to go back. Say it is a snapshot as of today and that the file contains the data.
+   Read the output. It lists the datasets, what reconciled, **what the dashboard opens with** (each KPI's latest value and change), and writes `capabilities.json` next to `dashboard.html` when `ask` is set (and injects `<meta name="claude:search" content="...">` right after `<title>`). Compare the preview numbers with numbers you already got from queries. If it prints `ERROR:` the message says what to fix; fix that and rebuild. Never edit the HTML by hand and never skip a reconcile failure: it means rows were dropped, duplicated or mistyped.
+8. **Deliver.**
+   - **When `spec.ask` is set, the ONLY delivery is a published artifact (`Artifact/publish`).** Never deliver the HTML as a bare file (`SendUserFile`) when `ask` is set, because `window.claude.use("mcp")` is only available in a published artifact and a bare file will fall back to "Ask Claude". If no artifact tool exists, tell the user plainly that **Ask Snowflake** will not work and tiles will fall back to Ask Claude.
+   - **Order: publish first, then declare.** Call `Artifact/publish` on `dashboard.html` (which already contains `<meta name="claude:search" content="...">` right after `<title>`; keep it 2–4 plain sentences under 600 chars), then call `declare_capabilities` with the JSON from `capabilities.json`:
+     `{"mcp":{"servers":[{"server":"<ask.connector>","tools":["<ask.tool>"]}]}}`
+     Then call `read_declaration` and confirm the server and tool are listed.
+   - In your final message, say in two or three sentences what is on it and how to test and use it: filters on top (click a chip to change it, `+ Add filter` to add one), drag across a trend chart to filter to a date range, click any bar on a bar chart to toggle it as a filter, ⓘ for definitions, and **click ✦ on a tile to open the "Ask Snowflake" dialog** (the first call may show a consent prompt). Say it is a snapshot as of today and that the file contains the data.
 9. **Mention the live option once**, and only once: a live version that refreshes is available as the optional add-on `snowflake-semantic-explorer-dashboards`, which an administrator sets up.
 
 ### Changing a dashboard you built

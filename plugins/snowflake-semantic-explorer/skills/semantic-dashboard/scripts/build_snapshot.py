@@ -719,12 +719,24 @@ def build(spec_path: Path, out_path: Path | None, ops_path: Path | None, save_sp
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         text = text.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")   # no "<" can reach the HTML parser
         html = TEMPLATE.read_text(encoding="utf-8").replace("__SNAPSHOT_JSON__", text, 1)
-        html = html.replace("<title>Semantic dashboard</title>", "<title>" + _esc(spec["title"]) + "</title>", 1)
+        search_desc = f"Interactive Snowflake semantic view dashboard: {spec['title']}."
+        if spec.get("subtitle"):
+            search_desc += f" {spec['subtitle']}"
+        search_desc = search_desc.replace('"', "'")[:590]
+        title_tag = "<title>" + _esc(spec["title"]) + '</title>\n<meta name="claude:search" content="' + _esc(search_desc) + '">'
+        html = html.replace("<title>Semantic dashboard</title>", title_tag, 1)
         if len(html.encode()) > MAX_BYTES:
             fail(f"the output would be {len(html) / 1e6:.1f} MB, over the {MAX_BYTES // 2**20} MB limit. Use fewer rows.")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(html, encoding="utf-8")
         log.append(f"wrote {out_path} ({len(html) / 1024:,.0f} KB, {sum(len(d['rows']) for d in datasets):,} rows)")
+        if spec.get("ask") and spec["ask"].get("connector"):
+            caps = {"mcp": {"servers": [{"server": spec["ask"]["connector"], "tools": [spec["ask"].get("tool") or "ask_semantic_view"]}]}}
+            caps_path = out_path.parent / "capabilities.json"
+            caps_path.write_text(json.dumps(caps, indent=2), encoding="utf-8")
+            log.append(f"wrote {caps_path}")
+            log.append("PUBLISH REQUIRED: spec.ask is set. Publish this HTML as a Claude Artifact (Artifact/publish), then call declare_capabilities with:")
+            log.append("  " + json.dumps(caps))
     return log
 
 

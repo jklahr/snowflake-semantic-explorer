@@ -644,7 +644,7 @@ function tileEl(tile) {
   }
   const tools = h('div', { class: 'tools' },
     iconBtn('info', 'About this data', null, b => attachInfo(b, tile)),
-    iconBtn('sparkle', (S.spec.ask && S.spec.ask.connector) ? 'Ask Snowflake' : 'Explain this data with Claude', () => openExplain(tile), null, 'ai'),
+    iconBtn('sparkle', inlineConfigured() ? 'Ask Snowflake' : 'Ask Claude', () => openExplain(tile), null, 'ai'),
     iconBtn('pencil', 'Edit tile', () => openTileEditor(tile)));
   head.append(tools);
   const el = h('section', { class: 'tile ' + tile.type, 'data-tile-id': tile.id, style: { gridColumn: `span ${tile.span || 4}` } }, head, body);
@@ -875,11 +875,11 @@ function renderAnswer(out, p, via) {
 /* ---------- Explain with AI (dialog) ---------- */
 function openExplain(tile) {
   const hasAsk = !!(S.spec.ask && S.spec.ask.connector);
-  const ta = h('textarea', { 'aria-label': hasAsk ? 'Question for Snowflake' : 'Question for Claude' }); ta.value = explainDefault(tile);
+  const inline = inlineConfigured();
+  const ta = h('textarea', { 'aria-label': inline ? 'Question for Snowflake' : 'Question for Claude' }); ta.value = explainDefault(tile);
   const ctx = h('input', { type: 'checkbox', checked: true, id: 'ctxchk' });
   const status = h('div', { class: 'muted', style: { marginTop: '6px' } });
   const out = h('div', { class: 'ask-out', 'aria-live': 'polite' });
-  const inline = inlineConfigured();
   let ac = null;
   const chat = inline ? null : h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     const text = explainMessage(tile, ta.value.trim() || explainDefault(tile), ctx.checked);
@@ -911,7 +911,9 @@ function openExplain(tile) {
       out.replaceChildren(h('div', { class: 'bad', text: mcpErrorText(e, server) }));
     } finally { clearTimeout(timer); ask.disabled = false; ac = null; }
   } }, icon('sparkle'), 'Ask Snowflake');
+  const notice = (hasAsk && !inline) ? h('div', { class: 'muted', style: { marginTop: '6px', padding: '6px 8px', background: 'var(--soft)', borderRadius: '6px' } }, 'Ask Snowflake is only available when this page is opened as a published artifact.') : null;
   showModal(h('div', null, h('h2', { text: inline ? 'Ask Snowflake' : 'Explain this data' }), h('div', { class: 'muted', text: tile.title }),
+    notice,
     h('div', { class: 'field' }, h('label', { text: 'Question (edit before sending)' }), ta),
     inline ? null : h('label', { class: 'opt', style: { display: 'flex', gap: '6px', alignItems: 'center' } }, ctx, 'Include dashboard context and the numbers shown (chat only)'),
     status, h('div', { class: 'btns' }, h('span'), h('div', { class: 'inline' }, h('button', { class: 'btn', type: 'button', text: 'Close', onclick: closeModal }), chat, ask)), out));
